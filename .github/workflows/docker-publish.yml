@@ -1,0 +1,123 @@
+name: Build, Push & Deploy Airflow Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "docker/**"
+      - "helm/values.yaml"
+      - ".github/workflows/docker-publish.yml"
+
+# Project-specific values come from GitHub Actions repo variables/secrets, not
+# from the source — so the workflow is portable and nothing is hardcoded.
+env:
+  REGISTRY: ${{ vars.GCP_REGION }}-docker.pkg.dev
+  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.INFRA_PROJECT }}/airflow-images/airflow-dbt
+  WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
+  SA_EMAIL: ${{ secrets.AIRFLOW_CD_SA }}
+  GKE_CLUSTER: airflow-cluster
+  GKE_ZONE: ${{ vars.GCP_ZONE }}
+  GKE_PROJECT: ${{ vars.INFRA_PROJECT }}
+
+jobs:
+  build-and-push:
+    name: Build & push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.SA_EMAIL }}
+          token_format: access_token
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Generate image tag
+        id: tag
+        run: echo "tag=$(date +%Y%m%d)-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE }}:latest
+
+  deploy:
+    name: Deploy to GKE
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.SA_EMAIL }}
+
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER }}
+          location: ${{ env.GKE_ZONE }}
+          project_id: ${{ env.GKE_PROJECT }}
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Add Airflow Helm repo
+        run: helm repo add apache-airflow https://airflow.apache.org && helm repo update
+
+      - name: Record current revision
+        id: pre
+        run: echo "revision=$(helm history airflow -n airflow --max 1 -o json | jq '.[0].revision')" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy via Helm upgrade
+        run: |
+          helm upgrade airflow apache-airflow/airflow \
+            -n airflow \
+            -f helm/values.yaml \
+            --set defaultAirflowTag="${{ needs.build-and-push.outputs.tag }}" \
+            --timeout 10m \
+            --wait
+
+      - name: Smoke test — verify pods are healthy
+        run: |
+          echo "Waiting 30s for pods to stabilize..."
+          sleep 30
+          UNHEALTHY=$(kubectl get pods -n airflow \
+            --field-selector=status.phase!=Succeeded \
+            -o jsonpath='{range .items[?(@.status.phase!="Running")]}{.metadata.name}{"\n"}{end}')
+          if [ -n "$UNHEALTHY" ]; then
+            echo "Unhealthy pods detected:"; echo "$UNHEALTHY"
+            kubectl get pods -n airflow
+            exit 1
+          fi
+          kubectl exec airflow-scheduler-0 -n airflow -c scheduler -- \
+            airflow dags list --output table 2>/dev/null | head -20
+          echo "All pods healthy. Deploy successful."
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deploy failed — rolling back to revision ${{ steps.pre.outputs.revision }}"
+          helm rollback airflow ${{ steps.pre.outputs.revision }} -n airflow --wait --timeout 5m

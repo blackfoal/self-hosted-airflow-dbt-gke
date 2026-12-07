@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars and fill in. Never commit the real file.
+infra_project_id         = "your-infra-project"
+analytics_project_id     = "your-analytics-project"
+analytics_project_number = "000000000000"
+region                   = "europe-west3"
+zone                     = "europe-west3-a"
+airflow_domain           = "airflow.example.com"
+github_org               = "your-org"
+dbt_repo                 = "dbt-bigquery"
+airflow_repo             = "data-airflow"

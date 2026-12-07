@@ -1,0 +1,34 @@
+{
+  "dag_id": "customers_daily",
+  "description": "Example: ingest a source, transform with dbt, then activate to a destination.",
+  "schedule": "0 4 * * *",
+  "timezone": "Europe/Berlin",
+  "start_date": "2025-01-01",
+  "catchup": false,
+  "default_args": {
+    "owner": "data-platform",
+    "retries": 1,
+    "retry_delay_minutes": 5
+  },
+  "tags": ["config-driven", "example", "daily"],
+  "steps": [
+    {
+      "task_id": "sync_source",
+      "type": "fivetran_sync",
+      "connector_id": "<CONNECTOR_ID>",
+      "poll_interval_seconds": 30,
+      "timeout_seconds": 7200
+    },
+    {
+      "task_id": "run_models",
+      "type": "dbt",
+      "dbt_commands": ["build --select tag:customers"]
+    },
+    {
+      "task_id": "activate_to_destination",
+      "type": "hightouch_sync",
+      "sync_id": 12345,
+      "wait_for_completion": true
+    }
+  ]
+}

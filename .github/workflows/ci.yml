@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint Python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check dags/ .github/scripts/
+      - run: ruff format --check dags/ .github/scripts/
+
+  validate-specs:
+    name: Validate pipeline specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python .github/scripts/validate_pipeline_specs.py
+
+  validate-dags:
+    name: Validate DAG imports
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Airflow (pinned to constraints)
+        run: |
+          pip install \
+            "apache-airflow==3.1.7" \
+            "apache-airflow-providers-cncf-kubernetes" \
+            "apache-airflow-providers-google" \
+            "apache-airflow-providers-standard" \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.1.7/constraints-3.12.txt"
+      - name: Parse all DAGs
+        run: |
+          cd dags
+          python -c "
+          import pipeline_factory
+          specs = pipeline_factory._load_specs()
+          print(f'Loaded {len(specs)} pipeline spec(s)')
+          for spec in specs:
+              dag = pipeline_factory._build_dag(spec)
+              print(f'  OK {dag.dag_id} — {len(dag.tasks)} task(s)')
+          print('All DAGs parsed successfully.')
+          "
+
+  docker-build:
+    name: Docker build test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (thrown away)
+        run: docker build --platform linux/amd64 -t airflow-test docker/

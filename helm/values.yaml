@@ -1,0 +1,218 @@
+# =============================================================================
+# Airflow Helm Chart — values.yaml
+# GKE Standard | LocalExecutor | Airflow 3.x
+# DAGs via git-sync | dbt via KubernetesPodOperator (pre-built image)
+#
+# Replace <INFRA_PROJECT>, <REGION>, <ORG>, <AIRFLOW_REPO> with your values.
+# =============================================================================
+
+executor: LocalExecutor
+defaultAirflowRepository: <REGION>-docker.pkg.dev/<INFRA_PROJECT>/airflow-images/airflow-dbt
+defaultAirflowTag: "3.1.7-1"
+
+migrateDatabaseJob:
+  enabled: true
+  useHelmHooks: true
+  jobAnnotations:
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+
+createUserJob:
+  defaultUser:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+# git-sync: pulls DAGs from the Airflow repo (scheduler, dag-processor, triggerer)
+# -----------------------------------------------------------------------------
+dags:
+  gitSync:
+    enabled: true
+    repo: "git@github.com:<ORG>/<AIRFLOW_REPO>.git"
+    branch: "main"
+    subPath: "dags"
+    sshKeySecret: airflow-dags-ssh-secret
+    wait: 60
+    containerName: git-sync-dags
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+# Metadata database: Cloud SQL PostgreSQL via private IP
+data:
+  metadataSecretName: airflow-metadata-db
+
+# Global env — GCP connection used by remote logging and operators.
+env:
+  - name: AIRFLOW_CONN_GOOGLE_CLOUD_DEFAULT
+    value: google-cloud-platform://?project=<INFRA_PROJECT>
+
+config:
+  core:
+    parallelism: "8"
+    dagbag_import_timeout: "60"
+  secrets:
+    backend: airflow.providers.google.cloud.secrets.secret_manager.CloudSecretManagerBackend
+    backend_kwargs: '{"connections_prefix":"airflow-connections","variables_prefix":"airflow-variables","sep":"-","project_id":"<INFRA_PROJECT>"}'
+  scheduler:
+    parsing_processes: "4"
+  logging:
+    remote_logging: "True"
+    remote_base_log_folder: "gs://<INFRA_PROJECT>-airflow-logs/logs"
+    remote_log_conn_id: "google_cloud_default"
+    logging_level: "INFO"
+
+# Workload Identity: K8s SA -> GCP SA (no key files)
+serviceAccount:
+  create: true
+  name: airflow-sa
+  annotations:
+    iam.gke.io/gcp-service-account: "airflow-sa@<INFRA_PROJECT>.iam.gserviceaccount.com"
+
+# -----------------------------------------------------------------------------
+# API Server. IAP auto-login: X-Goog-Authenticated-User-Email → REMOTE_USER → RBAC.
+# -----------------------------------------------------------------------------
+apiServer:
+  replicas: 1
+  args: ['bash', '-c', 'exec airflow api-server --proxy-headers']
+  env:
+    - name: FORWARDED_ALLOW_IPS
+      value: '*'
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: "airflow-sa@<INFRA_PROJECT>.iam.gserviceaccount.com"
+  startupProbe:
+    failureThreshold: 30
+    periodSeconds: 10
+    timeoutSeconds: 20
+  resources:
+    requests:
+      cpu: 150m
+      memory: 384Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+  service:
+    type: ClusterIP
+    annotations:
+      cloud.google.com/neg: '{"exposed_ports":{"8080":{"name":"airflow-api-server-neg"}}}'
+  apiServerConfig: |-
+    from typing import Any, Callable
+    import logging
+
+    from flask_appbuilder.const import AUTH_REMOTE_USER
+    from airflow.providers.fab.auth_manager.security_manager.override import (
+        FabAirflowSecurityManagerOverride,
+    )
+
+    log = logging.getLogger(__name__)
+
+    AUTH_TYPE = AUTH_REMOTE_USER
+    AUTH_USER_REGISTRATION = True
+    AUTH_USER_REGISTRATION_ROLE = "Op"
+
+    # Map approved accounts to elevated roles; everyone else defaults to "Op".
+    ADMIN_EMAILS = {
+        "admin@example.com",
+    }
+    # Read-only: browse DAGs, runs, and logs; cannot trigger/clear/pause.
+    VIEWER_EMAILS = {
+        "viewer@example.com",
+    }
+
+    class _IAPMiddleware:
+        """WSGI middleware: reads IAP header and sets REMOTE_USER."""
+
+        def __init__(self, app: Callable) -> None:
+            self.app = app
+
+        def __call__(self, environ: dict, start_response: Callable) -> Any:
+            raw = environ.get("HTTP_X_GOOG_AUTHENTICATED_USER_EMAIL", "")
+            if raw:
+                environ["REMOTE_USER"] = raw.split(":", 1)[1] if ":" in raw else raw
+            return self.app(environ, start_response)
+
+    class IAPSecurityManager(FabAirflowSecurityManagerOverride):
+        def __init__(self, appbuilder):
+            super().__init__(appbuilder)
+            app = appbuilder.get_app
+            app.wsgi_app = _IAPMiddleware(app.wsgi_app)
+
+        def auth_user_remote_user(self, username):
+            user = super().auth_user_remote_user(username)
+            if user:
+                if username in ADMIN_EMAILS:
+                    target = "Admin"
+                elif username in VIEWER_EMAILS:
+                    target = "Viewer"
+                else:
+                    target = "Op"
+                role = self.find_role(target)
+                if role and user.roles != [role]:
+                    user.roles = [role]
+                    self.update_user(user)
+                    log.info("Role set to '%s' for %s", target, username)
+            return user
+
+    SECURITY_MANAGER_CLASS = IAPSecurityManager
+
+# DAG Processor (new in Airflow 3)
+dagProcessor:
+  replicas: 1
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: "airflow-sa@<INFRA_PROJECT>.iam.gserviceaccount.com"
+  resources:
+    requests:
+      cpu: 200m
+      memory: 768Mi
+    limits:
+      cpu: 750m
+      memory: 1536Mi
+
+# Scheduler — tasks execute here (LocalExecutor); dbt runs in separate pods.
+scheduler:
+  replicas: 1
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: "airflow-sa@<INFRA_PROJECT>.iam.gserviceaccount.com"
+  startupProbe:
+    timeoutSeconds: 60
+    periodSeconds: 10
+    failureThreshold: 12
+  resources:
+    requests:
+      cpu: 750m
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 6Gi
+
+triggerer:
+  enabled: true
+  replicas: 1
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: "airflow-sa@<INFRA_PROJECT>.iam.gserviceaccount.com"
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+# Disabled components (not needed for LocalExecutor)
+flower:
+  enabled: false
+redis:
+  enabled: false
+statsd:
+  enabled: false
+postgresql:
+  enabled: false
+workers:
+  celery:
+    replicas: 0
